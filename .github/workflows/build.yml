@@ -1,0 +1,87 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages (platform 35, build-tools, NDK, CMake)
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Using keystore from repository secrets"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "TD_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "TD_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "TD_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret set - generating a throwaway signing key. Add secrets (see README) so release updates install over each other."
+            keytool -genkeypair -v -keystore "$KS" -alias turbo -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass turbo123 -keypass turbo123 -dname "CN=Turbo Downloader, O=TurboDownloader, C=SY"
+            echo "TD_KEYSTORE_PASSWORD=turbo123" >> "$GITHUB_ENV"
+            echo "TD_KEY_ALIAS=turbo" >> "$GITHUB_ENV"
+            echo "TD_KEY_PASSWORD=turbo123" >> "$GITHUB_ENV"
+          fi
+          echo "TD_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Build debug and release APKs
+        run: ./gradlew --no-daemon assembleDebug assembleRelease
+
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/TurboDownloader-1.0.0-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk out/TurboDownloader-1.0.0-release.apk
+          ls -l out
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboDownloader-APKs
+          path: out/*.apk
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.0-build${{ github.run_number }}"
+          gh release create "$TAG" out/*.apk \
+            --title "Turbo Downloader 1.0.0 (build ${{ github.run_number }})" \
+            --notes "Debug and signed release APKs built from ${{ github.sha }}. Install the release APK on your phone." \
+            --latest
